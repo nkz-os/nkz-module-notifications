@@ -57,48 +57,27 @@ def _resolve_tenant_for_entity(conn, entity_id: str) -> str | None:
     return None
 
 
-def _parcel_names() -> dict[str, dict[str, str]]:
-    """Mapa tenant -> {parcela URN -> name}, en una consulta por tenant activo."""
+def _parcel_name(tenant: str, ref) -> str:
+    """Name of the parcel an alert points at; empty when it has none or cannot be read."""
     from nkz_platform_sdk import SyncOrionClient
 
     from app.config import get_settings
 
+    if not str(ref or "").startswith("urn:ngsi-ld:AgriParcel:"):
+        return ""
     settings = get_settings()
-    out: dict[str, dict[str, str]] = {}
-    conn = get_conn()
     try:
-        with conn.cursor() as cur:
-            cur.execute(
-                "SELECT DISTINCT tenant_id FROM module_tenant_plan "
-                "WHERE status = 'active' AND tenant_id IS NOT NULL"
-            )
-            tenants = [r["tenant_id"] for r in cur.fetchall()]
-    except Exception:  # noqa: BLE001
-        return out
-    finally:
-        conn.close()
-
-    for tenant in tenants:
-        try:
-            with SyncOrionClient(
-                tenant, base_url=settings.orion_ld_url, context_url=settings.context_url
-            ) as orion:
-                parcels = orion.query_entities(type="AgriParcel", limit=1000)
-            names = {}
-            for p in parcels:
-                pid = p.get("id")
-                name = p.get("name")
-                if isinstance(name, dict):
-                    name = name.get("value")
-                if pid and name:
-                    names[pid] = name
-            out[tenant] = names
-        except Exception:  # noqa: BLE001
-            continue
-    return out
+        with SyncOrionClient(
+            tenant, base_url=settings.orion_ld_url, context_url=settings.context_url
+        ) as orion:
+            parcel = orion.get_entity(str(ref)) or {}
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("notify: parcel name unavailable for %s: %s", ref, exc)
+        return ""
+    return str(_unwrap(parcel.get("name")) or "")
 
 
-def _process_alert_background(tenant_hint: str | None, entity: dict, names_by_tenant: dict) -> None:
+def _process_alert_background(tenant_hint: str | None, entity: dict) -> None:
     """Procesa una Alert en segundo plano: inmediata o cola de digest."""
     from app.dispatcher.router import handle_alert
 
@@ -108,9 +87,7 @@ def _process_alert_background(tenant_hint: str | None, entity: dict, names_by_te
         if not tenant_id:
             logger.warning("notify: cannot resolve tenant for alert %s", entity.get("id"))
             return
-        parcel_names = names_by_tenant.get(tenant_id, {})
-        ref = _unwrap(entity.get("refEntity"))
-        parcel_name = parcel_names.get(str(ref) if ref else "", "")
+        parcel_name = _parcel_name(tenant_id, _unwrap(entity.get("refEntity")))
         outcome = handle_alert(tenant_id, entity, parcel_name=parcel_name)
         logger.info("notify: alert %s -> %s", entity.get("id"), outcome)
     except Exception as exc:  # noqa: BLE001
@@ -142,9 +119,8 @@ async def ngsi_ld_notify(
         return Response(status_code=204)
 
     def _background():
-        names_by_tenant = _parcel_names()
         for entity in alerts:
-            _process_alert_background(x_ngsild_tenant, entity, names_by_tenant)
+            _process_alert_background(x_ngsild_tenant, entity)
 
     loop = asyncio.get_running_loop()
     loop.run_in_executor(None, _background)

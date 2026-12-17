@@ -34,9 +34,7 @@ def test_notify_returns_204_without_processing_sync():
 
 def test_notify_ignores_non_alert_entities():
     app.dependency_overrides[verify_internal_secret] = lambda: None
-    with patch("app.api.internal._parcel_names", return_value={}), patch(
-        "app.api.internal._process_alert_background"
-    ) as bg_mock:
+    with patch("app.api.internal._process_alert_background") as bg_mock:
         try:
             with TestClient(app) as c:
                 r = c.post(
