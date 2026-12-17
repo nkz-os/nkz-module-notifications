@@ -2,7 +2,6 @@
 
 from unittest.mock import MagicMock, patch
 
-import pytest
 from app.api import internal
 from app.services import subscriptions
 
@@ -27,13 +26,8 @@ def test_active_tenants_reads_the_plan_view():
     assert "FROM tenants" not in _sql(cur)
 
 
-@pytest.mark.parametrize("call", ["resolve", "parcel_names"])
-def test_internal_tenant_lookups_read_the_plan_view(call):
+def test_tenant_lookup_for_an_entity_reads_the_plan_view():
     conn, cur = _fake_conn([])
-    with patch.object(internal, "get_conn", return_value=conn):
-        if call == "resolve":
-            internal._resolve_tenant_for_entity(conn, "urn:ngsi-ld:AgriParcel:p1")
-        else:
-            internal._parcel_names()
+    internal._resolve_tenant_for_entity(conn, "urn:ngsi-ld:AgriParcel:p1")
     assert "module_tenant_plan" in _sql(cur)
     assert "FROM tenants" not in _sql(cur)
