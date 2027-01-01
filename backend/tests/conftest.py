@@ -21,14 +21,29 @@ class _EveryTenant(frozenset):
         raise AssertionError("set an explicit enabled-tenant list in this test")
 
 
+class _EveryAnswer:
+    """A fresh answer that says "enabled" for every organisation."""
+
+    tenants = _EveryTenant()
+    stale = False
+
+    def has(self, tenant_id) -> bool:
+        return True
+
+
 @pytest.fixture(autouse=True)
 def _notifications_enabled_everywhere(monkeypatch):
     """Existing tests predate the rule; tests of the rule itself override these patches."""
     from app.services import installations
 
     installations._reset_for_tests()
-    monkeypatch.setattr(installations, "lookup", lambda **_: installations.Answer(_EveryTenant(), stale=False))
+    monkeypatch.setattr(installations, "lookup", lambda **_: _EveryAnswer())
     monkeypatch.setattr(installations, "enabled_tenants", lambda **_: _EveryTenant())
     monkeypatch.setattr(installations, "is_enabled", lambda tenant_id, **_: True)
+
+    async def _no_refresher():
+        return None
+
+    monkeypatch.setattr(installations, "run_refresher", _no_refresher)
     yield
     installations._reset_for_tests()

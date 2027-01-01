@@ -90,7 +90,8 @@ def _process_alert_background(tenant_hint: str | None, entity: dict) -> None:
             return
         # The subscription may outlive a deactivation by up to one reconcile pass: check again.
         try:
-            enabled = installations.is_enabled(tenant_id)
+            # wait=False: never waits for entity-manager; memory only, refreshed in the background.
+            enabled = installations.is_enabled(tenant_id, wait=False)
         except installations.InstallationsUnknown:
             logger.error("notify: alert %s tenant=%s NOT sent: installations unknown", entity.get("id"), tenant_id)
             return

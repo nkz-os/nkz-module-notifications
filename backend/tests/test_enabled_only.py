@@ -21,6 +21,7 @@ from app.services import installations, subscriptions
 REAL_LOOKUP = installations.lookup
 REAL_ENABLED_TENANTS = installations.enabled_tenants
 REAL_IS_ENABLED = installations.is_enabled
+REAL_RUN_REFRESHER = installations.run_refresher
 
 ON, OFF = "tenant-on", "tenant-off"
 
@@ -318,3 +319,175 @@ def test_reconcile_touches_nothing_when_the_platform_does_not_answer():
     assert result["skipped"] == "unavailable"
     registrar.ensure_all.assert_not_called()
     registrar.remove_all.assert_not_called()
+
+
+# ---- the Orion path never waits for entity-manager (Orion pauses a subscription after 3 slow answers) ----
+
+@pytest.fixture
+def slow_em(monkeypatch):
+    """entity-manager that takes 10 s and then fails; released at teardown."""
+    import threading
+
+    monkeypatch.setattr(installations, "lookup", REAL_LOOKUP)
+    monkeypatch.setattr(installations, "enabled_tenants", REAL_ENABLED_TENANTS)
+    monkeypatch.setattr(installations, "is_enabled", REAL_IS_ENABLED)
+    installations._reset_for_tests()
+    release = threading.Event()
+    asked = []
+
+    def fetch():
+        asked.append(1)
+        release.wait(10)
+        raise _down()
+
+    monkeypatch.setattr(installations, "_fetch_enabled", fetch)
+    yield asked
+    release.set()
+    for _ in range(50):
+        if not installations._fetch_lock.locked():
+            break
+        import time as _t
+        _t.sleep(0.02)
+    installations._reset_for_tests()
+
+
+def _seed(tenants, age_s):
+    import time as _t
+    installations._last = (_t.monotonic() - age_s, frozenset(tenants))
+
+
+def test_five_parallel_alerts_never_wait_for_a_slow_platform(slow_em):
+    import threading
+    import time as _t
+
+    _seed({ON}, age_s=120)  # stale: a refresh is due, and the platform takes 10 s
+    done = []
+    with patch.object(internal, "get_conn", return_value=MagicMock()), \
+         patch.object(internal, "_parcel_name", return_value=""), \
+         patch("app.dispatcher.router.handle_alert", return_value="sent") as handle:
+        start = _t.monotonic()
+        threads = [threading.Thread(target=lambda: (internal._process_alert_background(ON, _alert()),
+                                                    done.append(_t.monotonic() - start))) for _ in range(5)]
+        for th in threads:
+            th.start()
+        for th in threads:
+            th.join(5)
+    assert len(done) == 5 and max(done) < 2.0, done
+    assert handle.call_count == 5  # enabled in the stale answer: sent
+    assert len(slow_em) == 1  # one background ask, not one per alert
+    assert not installations._state_lock.locked()  # the ask is running, the state lock is free
+
+
+def test_five_parallel_notifications_get_204_in_under_2_s(slow_em):
+    import time as _t
+
+    import httpx
+
+    from app.main import app
+    from app.middleware import verify_internal_secret
+
+    _seed({ON}, age_s=120)
+    app.dependency_overrides[verify_internal_secret] = lambda: None
+
+    async def five():
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as c:
+            async def one():
+                t0 = _t.monotonic()
+                r = await c.post("/api/notifications/internal/notify",
+                                 json={"data": [_alert()]}, headers={"NGSILD-Tenant": ON})
+                return r.status_code, _t.monotonic() - t0
+            return await asyncio.gather(*[one() for _ in range(5)])
+
+    try:
+        with patch.object(internal, "get_conn", return_value=MagicMock()), \
+             patch.object(internal, "_parcel_name", return_value=""), \
+             patch("app.dispatcher.router.handle_alert", return_value="sent"):
+            results = asyncio.run(five())
+    finally:
+        app.dependency_overrides.pop(verify_internal_secret, None)
+    assert [code for code, _ in results] == [204] * 5
+    assert max(s for _, s in results) < 2.0, results
+
+
+def test_the_state_lock_is_free_while_the_platform_is_asked(slow_em):
+    import time as _t
+
+    installations._refresh_in_background(_t.monotonic)
+    for _ in range(50):
+        if slow_em:
+            break
+        _t.sleep(0.02)
+    assert slow_em  # the ask is in flight
+    assert installations._state_lock.acquire(timeout=0.5)
+    installations._state_lock.release()
+
+
+def test_no_answer_in_memory_sends_nothing_at_once_with_an_error(slow_em, caplog):
+    import time as _t
+
+    with caplog.at_level(logging.ERROR), \
+         patch.object(internal, "get_conn", return_value=MagicMock()), \
+         patch.object(internal, "_parcel_name", return_value=""), \
+         patch("app.dispatcher.router.handle_alert", return_value="sent") as handle:
+        t0 = _t.monotonic()
+        internal._process_alert_background(ON, _alert())
+        took = _t.monotonic() - t0
+    assert took < 2.0
+    handle.assert_not_called()
+    assert "NOT sent" in caplog.text
+
+
+# ---- organisation id forms ----
+
+def test_an_organisation_matches_in_any_of_its_id_forms(real_rule):
+    real_rule.answers.append({"demo-coop"})
+    clock = Clock()
+    assert installations.is_enabled("demo-coop", clock=clock) is True
+    assert installations.is_enabled("Demo_Coop", clock=clock) is True
+    assert installations.is_enabled("demo-coop-2", clock=clock) is False
+
+
+def test_the_digest_matches_a_queue_row_in_another_id_form(monkeypatch):
+    fresh = lambda: installations.Answer(frozenset({"demo-coop"}), stale=False)  # noqa: E731
+    cur, dispatcher = _digest(monkeypatch, ["demo_coop"], [ITEM], fresh)
+    assert sender.send_digest_once() == {"tenants": 1, "sent": 1}
+    assert [c.args[0] for c in dispatcher.dispatch_digest.call_args_list] == ["demo_coop"]
+
+
+# ---- background refresh ----
+
+def _refresher_waits(monkeypatch, ok):
+    waits = []
+
+    async def fake_sleep(s):
+        waits.append(s)
+        raise asyncio.CancelledError
+
+    monkeypatch.setattr(installations, "refresh_now", lambda: ok)
+    monkeypatch.setattr(installations.asyncio, "sleep", fake_sleep)
+    with pytest.raises(asyncio.CancelledError):
+        asyncio.run(REAL_RUN_REFRESHER())
+    return waits
+
+
+def test_the_refresher_asks_every_45_s_and_every_15_s_after_a_failure(monkeypatch):
+    assert _refresher_waits(monkeypatch, True) == [installations.REFRESH_S] == [45.0]
+    assert _refresher_waits(monkeypatch, False) == [installations.REFRESH_FAILED_S] == [15.0]
+    assert installations.REFRESH_S < installations.FRESH_S
+
+
+def test_the_pod_starts_the_refresher(monkeypatch):
+    from fastapi.testclient import TestClient
+
+    from app.main import app
+
+    started = []
+
+    async def fake():
+        started.append(1)
+
+    monkeypatch.setattr(installations, "run_refresher", fake)
+    with TestClient(app):
+        pass
+    assert started == [1]

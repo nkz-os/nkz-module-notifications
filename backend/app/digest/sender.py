@@ -81,7 +81,7 @@ def send_digest_once() -> dict:
     dispatcher = NotificationDispatcher()
     for row in tenant_rows:
         tenant_id = row["tenant_id"]
-        if tenant_id not in answer.tenants:
+        if not answer.has(tenant_id):
             if answer.stale:
                 # An old answer cannot prove "not enabled": keep the items for the next pass.
                 logger.warning("digest for %s kept for later: not in a stale installations answer", tenant_id)
