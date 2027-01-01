@@ -15,6 +15,7 @@ from app.config import get_settings
 from app.digest.weekly import render, schedule, store
 from app.digest.weekly.texts import LANGS
 from app.middleware import AuthContext, require_roles
+from app.services import installations
 
 logger = logging.getLogger(__name__)
 
@@ -120,6 +121,13 @@ def run(body: RunBody):
         return {"dry_run": True, "report": report, "email": mail}
     if not body.only_user_id:
         raise HTTPException(status_code=400, detail="only_user_id is required unless dry_run")
+    # A real send follows the same rule as the scheduler: only where the module is enabled.
+    try:
+        enabled = installations.is_enabled(body.tenant_id)
+    except installations.InstallationsUnknown:
+        raise HTTPException(status_code=503, detail="installations unknown, nothing sent")
+    if not enabled:
+        raise HTTPException(status_code=409, detail="module not enabled for this tenant")
     try:
         out = schedule.run_manual(body.tenant_id, now=now, only_user_id=body.only_user_id,
                                   include_zulip=body.zulip)

@@ -28,7 +28,7 @@ install_access_log_redaction()
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    """Application lifespan: reconciliador de suscripciones + digest sender."""
+    """Application lifespan: instalaciones en memoria + reconciliador de suscripciones + digest sender."""
     settings = get_settings()
     logger.info("%s v%s starting — prefix=%s", settings.app_name, settings.app_version, settings.api_prefix)
     
@@ -39,15 +39,18 @@ async def lifespan(app: FastAPI):
 
     from app.digest.sender import run_digest_sender
     from app.digest.weekly.schedule import run_weekly_scheduler
+    from app.services.installations import run_refresher
     from app.services.subscriptions import run_subscription_reconciler
 
+    # First: where the module is enabled, kept fresh in memory for every sender.
+    installations_task = asyncio.create_task(run_refresher())
     reconciler_task = asyncio.create_task(run_subscription_reconciler())
     digest_task = asyncio.create_task(run_digest_sender())
     weekly_task = asyncio.create_task(run_weekly_scheduler())
 
     yield
 
-    for task in (reconciler_task, digest_task, weekly_task):
+    for task in (installations_task, reconciler_task, digest_task, weekly_task):
         task.cancel()
         try:
             await task

@@ -1,4 +1,4 @@
-"""The module reads tenants through the platform view, never the core table."""
+"""The module reads tenants through the platform (view or API), never the core table."""
 
 from unittest.mock import MagicMock, patch
 
@@ -18,12 +18,10 @@ def _sql(cur) -> str:
     return " ".join(str(c.args[0]) for c in cur.execute.call_args_list)
 
 
-def test_active_tenants_reads_the_plan_view():
-    conn, cur = _fake_conn([{"tenant_id": "tenant-a"}])
-    with patch.object(subscriptions, "get_conn", return_value=conn):
-        assert subscriptions.active_tenants() == ["tenant-a"]
-    assert "module_tenant_plan" in _sql(cur)
-    assert "FROM tenants" not in _sql(cur)
+def test_subscriptions_ask_the_platform_not_the_database():
+    """Where the subscription exists follows the installation, as entity-manager reports it."""
+    assert not hasattr(subscriptions, "get_conn")
+    assert not hasattr(subscriptions, "active_tenants")
 
 
 def test_tenant_lookup_for_an_entity_reads_the_plan_view():

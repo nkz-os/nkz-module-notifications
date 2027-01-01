@@ -1,8 +1,11 @@
 """Registro idempotente de la suscripción Orion-LD a Alert.
 
-Las notificaciones son capacidad de plataforma: la suscripción se registra en
-TODOS los tenants activos (la entrega solo ocurre donde el tenant configura
-canales). El SDK >=0.8.5 hace PATCH sobre 409 y reactiva suscripciones pausadas.
+La suscripción existe solo en las organizaciones donde notifications está
+ACTIVADO. Dónde lo está lo dice la plataforma (entity-manager, SDK
+`reconcile_installations`), no una consulta propia: crea donde está activado,
+quita las suyas donde no, y no toca nada si la plataforma no responde.
+Corre al arrancar y cada hora. Entre pasadas, `/internal/notify` vuelve a
+comprobar la instalación antes de enviar (app.services.installations).
 """
 
 import asyncio
@@ -13,34 +16,14 @@ from nkz_platform_sdk.notify_auth import derived_tokens_from_env
 from nkz_platform_sdk.subscriptions import SubscriptionRegistrar
 
 from app.config import get_settings
-from app.db import get_conn
+from app.services import installations
+from app.services.installations import MODULE_ID
 
 logger = logging.getLogger(__name__)
 
 MODULE_NAME = "notifications"
 # None: no throttling (bursts of per-parcel upserts must not be dropped).
 ALERT_THROTTLING = None
-
-
-def active_tenants() -> list[str]:
-    """Todos los tenants activos (las notificaciones no son opt-in por módulo)."""
-    settings = get_settings()
-    if not settings.postgres_url:
-        logger.error("POSTGRES_URL not set — cannot resolve tenants for subscriptions")
-        return []
-    conn = get_conn()
-    try:
-        with conn.cursor() as cur:
-            cur.execute(
-                "SELECT DISTINCT tenant_id FROM module_tenant_plan "
-                "WHERE status = 'active' AND tenant_id IS NOT NULL AND tenant_id <> ''"
-            )
-            return sorted(r["tenant_id"] for r in cur.fetchall())
-    except Exception as exc:  # noqa: BLE001
-        logger.warning("active tenants query failed: %s", exc)
-        return []
-    finally:
-        conn.close()
 
 
 def build_registrar() -> SubscriptionRegistrar | None:
@@ -70,32 +53,45 @@ def build_registrar() -> SubscriptionRegistrar | None:
     )
 
 
-async def _active_tenants_async() -> list[str]:
-    return await asyncio.to_thread(active_tenants)
+_registrar: SubscriptionRegistrar | None = None
 
 
-async def reconcile_once(registrar: SubscriptionRegistrar) -> dict | None:
-    try:
-        tenants = await _active_tenants_async()
-    except Exception as exc:  # noqa: BLE001
-        logger.warning("Subscription reconcile skipped, tenant lookup failed: %s", exc)
+def get_registrar() -> SubscriptionRegistrar | None:
+    """One registrar per process: its lock serializes the heal passes."""
+    global _registrar
+    if _registrar is None:
+        _registrar = build_registrar()
+    return _registrar
+
+
+async def reconcile_once(registrar: SubscriptionRegistrar | None = None) -> dict | None:
+    """Una pasada de reconciliación. Nunca lanza; None sin registrador."""
+    registrar = registrar or get_registrar()
+    if registrar is None:
         return None
-    result = await registrar.ensure_all(tenants)
-    logger.info(
-        "Subscriptions reconciled for %s: created=%d converged=%d skipped=%d errors=%d",
-        tenants,
-        result["created"],
-        result.get("converged", 0),
-        result.get("skipped", 0),
-        len(result["errors"]),
+    result = await registrar.reconcile_installations(
+        MODULE_ID, internal_secret=installations.internal_secret()
     )
-    for error in result["errors"]:
+    if "skipped" in result:
+        logger.warning("Subscription reconcile skipped: %s", result.get("reason"))
+        return result
+    ensured, removed = result["ensured"], result["removed"]
+    logger.info(
+        "Subscriptions reconciled: created=%d converged=%d skipped=%d removed=%d errors=%d",
+        ensured["created"],
+        ensured.get("converged", 0),
+        ensured.get("skipped", 0),
+        removed["removed"],
+        len(ensured["errors"]) + len(removed["errors"]),
+    )
+    for error in ensured["errors"] + removed["errors"]:
         logger.warning("Subscription reconcile error: %s", error)
     return result
 
 
 async def run_subscription_reconciler(interval_minutes: int = 60) -> None:
-    registrar = build_registrar()
+    """Reconcilia ahora y luego cada `interval_minutes`. Nunca lanza."""
+    registrar = get_registrar()
     if registrar is None:
         return
     try:
@@ -104,4 +100,6 @@ async def run_subscription_reconciler(interval_minutes: int = 60) -> None:
         raise
     except Exception as exc:  # noqa: BLE001
         logger.warning("Initial subscription reconcile failed: %s", exc)
-    await registrar.periodic_heal(_active_tenants_async, interval_minutes=interval_minutes)
+    await registrar.periodic_reconcile(
+        MODULE_ID, interval_minutes, internal_secret=installations.internal_secret()
+    )

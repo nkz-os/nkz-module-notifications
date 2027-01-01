@@ -12,7 +12,7 @@ from enum import Enum
 from zoneinfo import ZoneInfo
 
 from app.config import get_settings
-from app.services.subscriptions import active_tenants
+from app.services import installations
 
 from . import compose, deliver, sources, store
 
@@ -213,11 +213,20 @@ def run_manual(tenant_id: str, *, now: datetime, only_user_id: str, include_zuli
 
 
 def run_once(now: datetime) -> dict:
-    """One pass over every active tenant. One tenant failing never stops the others."""
+    """One pass over every tenant where notifications is enabled. One tenant failing never stops the others.
+
+    When nobody can say where it is enabled, the pass sends nothing and is not recorded: no week is
+    marked delivered or missed, so the next pass (INTERVAL_S later) does the same work again.
+    """
     if not get_settings().weekly_report_enabled or not in_scan_window(now):
         return {}
+    try:
+        tenants = sorted(installations.enabled_tenants())
+    except installations.InstallationsUnknown:
+        logger.error("weekly_report pass postponed: installations unknown, nothing sent")
+        return {"postponed": "installations_unknown"}
     out = {}
-    for tenant in active_tenants():
+    for tenant in tenants:
         try:
             out[tenant] = run_tenant(tenant, now=now)
         except Exception as exc:  # noqa: BLE001

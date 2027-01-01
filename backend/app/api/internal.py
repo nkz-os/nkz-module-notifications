@@ -15,6 +15,7 @@ from fastapi import APIRouter, Depends, Header, HTTPException, Request, Response
 
 from app.db import get_conn
 from app.middleware import verify_internal_secret
+from app.services import installations
 
 logger = logging.getLogger(__name__)
 
@@ -86,6 +87,16 @@ def _process_alert_background(tenant_hint: str | None, entity: dict) -> None:
         tenant_id = tenant_hint or _resolve_tenant_for_entity(conn, entity.get("id"))
         if not tenant_id:
             logger.warning("notify: cannot resolve tenant for alert %s", entity.get("id"))
+            return
+        # The subscription may outlive a deactivation by up to one reconcile pass: check again.
+        try:
+            # wait=False: never waits for entity-manager; memory only, refreshed in the background.
+            enabled = installations.is_enabled(tenant_id, wait=False)
+        except installations.InstallationsUnknown:
+            logger.error("notify: alert %s tenant=%s NOT sent: installations unknown", entity.get("id"), tenant_id)
+            return
+        if not enabled:
+            logger.info("notify: alert %s tenant=%s dropped: module not enabled", entity.get("id"), tenant_id)
             return
         parcel_name = _parcel_name(tenant_id, _unwrap(entity.get("refEntity")))
         outcome = handle_alert(tenant_id, entity, parcel_name=parcel_name)
