@@ -16,6 +16,7 @@ from nkz_platform_sdk.notify_auth import derived_tokens_from_env
 from nkz_platform_sdk.subscriptions import SubscriptionRegistrar
 
 from app.config import get_settings
+from app.services import installations
 from app.services.installations import MODULE_ID
 
 logger = logging.getLogger(__name__)
@@ -68,7 +69,9 @@ async def reconcile_once(registrar: SubscriptionRegistrar | None = None) -> dict
     registrar = registrar or get_registrar()
     if registrar is None:
         return None
-    result = await registrar.reconcile_installations(MODULE_ID)
+    result = await registrar.reconcile_installations(
+        MODULE_ID, internal_secret=installations.internal_secret()
+    )
     if "skipped" in result:
         logger.warning("Subscription reconcile skipped: %s", result.get("reason"))
         return result
@@ -97,4 +100,6 @@ async def run_subscription_reconciler(interval_minutes: int = 60) -> None:
         raise
     except Exception as exc:  # noqa: BLE001
         logger.warning("Initial subscription reconcile failed: %s", exc)
-    await registrar.periodic_reconcile(MODULE_ID, interval_minutes)
+    await registrar.periodic_reconcile(
+        MODULE_ID, interval_minutes, internal_secret=installations.internal_secret()
+    )

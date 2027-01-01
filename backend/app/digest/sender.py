@@ -73,7 +73,7 @@ def send_digest_once() -> dict:
     if not tenant_rows:
         return {"tenants": 0, "sent": 0}
     try:
-        enabled = installations.enabled_tenants()
+        answer = installations.lookup()
     except installations.InstallationsUnknown:
         logger.error("digest pass postponed: installations unknown, nothing sent or marked")
         return {"postponed": "installations_unknown"}
@@ -81,8 +81,16 @@ def send_digest_once() -> dict:
     dispatcher = NotificationDispatcher()
     for row in tenant_rows:
         tenant_id = row["tenant_id"]
-        if tenant_id not in enabled:
-            _mark_sent(tenant_id)
+        if tenant_id not in answer.tenants:
+            if answer.stale:
+                # An old answer cannot prove "not enabled": keep the items for the next pass.
+                logger.warning("digest for %s kept for later: not in a stale installations answer", tenant_id)
+                continue
+            try:
+                _mark_sent(tenant_id)
+            except Exception as exc:  # noqa: BLE001 - one tenant's failure must not stop the pass
+                logger.warning("digest discard for %s not recorded: %s", tenant_id, exc)
+                continue
             logger.info("digest discarded for %s: module not enabled", tenant_id)
             continue
         conn = get_conn()
