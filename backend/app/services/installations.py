@@ -43,8 +43,9 @@ from app.config import get_settings
 logger = logging.getLogger(__name__)
 
 MODULE_ID = "notifications"
-# A good answer newer than this is reused without asking again.
-FRESH_S = 60.0
+# A good answer newer than this is reused without asking again. After a deactivation an alert can
+# still go out for up to this long (activation already waits for the next subscription reconcile).
+FRESH_S = 300.0
 # When entity-manager does not answer, a good answer up to this old is still used.
 STALE_OK_S = 900.0
 # After a failed ask, a waiting caller does not ask again for this long (each ask can take 10 s).
@@ -54,7 +55,7 @@ ASK_TIMEOUT_S = 10.0
 # Background refresh: on success every REFRESH_S, after a failure every REFRESH_FAILED_S.
 # REFRESH_S + 2 * ASK_TIMEOUT_S < FRESH_S: an answer is stamped when its ask starts, so even with two
 # slowest asks in a row the next answer lands before the current one stops being fresh.
-REFRESH_S = 30.0
+REFRESH_S = 240.0
 REFRESH_FAILED_S = 15.0
 
 

@@ -65,7 +65,7 @@ def test_a_fresh_answer_is_reused_and_an_old_one_asked_again(real_rule):
     clock = Clock()
     real_rule.answers.extend([{ON}, {ON, OFF}])
     assert installations.enabled_tenants(clock=clock) == {ON}
-    clock.t += 59
+    clock.t += installations.FRESH_S - 1
     assert installations.enabled_tenants(clock=clock) == {ON}
     assert real_rule.call_count == 1
     clock.t += 2
@@ -73,7 +73,7 @@ def test_a_fresh_answer_is_reused_and_an_old_one_asked_again(real_rule):
     assert real_rule.call_count == 2
 
 
-def test_an_answer_exactly_60_s_old_is_asked_again(real_rule):
+def test_an_answer_exactly_fresh_s_old_is_asked_again(real_rule):
     clock = Clock()
     real_rule.answers.extend([{ON}, {ON, OFF}])
     installations.enabled_tenants(clock=clock)
@@ -94,7 +94,7 @@ def test_a_stale_answer_never_proves_not_enabled(real_rule):
     clock = Clock()
     real_rule.answers.extend([{ON}, _down()])
     installations.enabled_tenants(clock=clock)
-    clock.t += 5 * 60
+    clock.t += installations.FRESH_S + 60
     with pytest.raises(installations.InstallationsUnknown):
         installations.is_enabled(OFF, clock=clock)  # maybe enabled since: neither sent nor dropped
 
@@ -103,7 +103,7 @@ def test_after_a_failure_the_platform_is_not_asked_again_for_30_s(real_rule):
     clock = Clock()
     real_rule.answers.extend([{ON}, _down(), {ON, OFF}])
     installations.enabled_tenants(clock=clock)
-    clock.t += 120
+    clock.t += installations.FRESH_S + 60
     assert installations.enabled_tenants(clock=clock) == {ON}  # stale
     clock.t += 10
     assert installations.enabled_tenants(clock=clock) == {ON}  # still stale, not asked
@@ -360,7 +360,7 @@ def test_five_parallel_alerts_never_wait_for_a_slow_platform(slow_em):
     import threading
     import time as _t
 
-    _seed({ON}, age_s=120)  # stale: a refresh is due, and the platform takes 10 s
+    _seed({ON}, age_s=installations.FRESH_S + 60)  # stale: a refresh is due, and the platform takes 10 s
     done = []
     with patch.object(internal, "get_conn", return_value=MagicMock()), \
          patch.object(internal, "_parcel_name", return_value=""), \
@@ -386,7 +386,7 @@ def test_five_parallel_notifications_get_204_in_under_2_s(slow_em):
     from app.main import app
     from app.middleware import verify_internal_secret
 
-    _seed({ON}, age_s=120)
+    _seed({ON}, age_s=installations.FRESH_S + 60)
     app.dependency_overrides[verify_internal_secret] = lambda: None
 
     async def five():
@@ -471,8 +471,8 @@ def _refresher_waits(monkeypatch, ok):
     return waits
 
 
-def test_the_refresher_asks_every_45_s_and_every_15_s_after_a_failure(monkeypatch):
-    assert _refresher_waits(monkeypatch, True) == [installations.REFRESH_S] == [30.0]
+def test_the_refresher_asks_every_240_s_and_every_15_s_after_a_failure(monkeypatch):
+    assert _refresher_waits(monkeypatch, True) == [installations.REFRESH_S] == [240.0]
     assert _refresher_waits(monkeypatch, False) == [installations.REFRESH_FAILED_S] == [15.0]
 
 
