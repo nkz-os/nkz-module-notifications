@@ -254,3 +254,36 @@ def test_digest_task_still_starts(monkeypatch):
     with TestClient(m.create_app()):
         pass
     assert sorted(started) == ["digest", "reconciler", "weekly"]
+
+
+# ---- a real run follows the installation rule ----
+
+def test_real_run_refuses_a_tenant_without_the_module(run, monkeypatch):
+    from app.services import installations
+
+    monkeypatch.setattr(installations, "is_enabled", lambda t, **_: False)
+    r = run.post(f"{P}/internal/weekly-report/run",
+                 json={"tenant_id": T, "dry_run": False, "only_user_id": "u9"}, headers=SECRET)
+    assert r.status_code == 409
+    assert run.calls["manual"] == []
+
+
+def test_real_run_sends_nothing_when_installations_are_unknown(run, monkeypatch):
+    from app.services import installations
+
+    def unknown(t, **_):
+        raise installations.InstallationsUnknown("down")
+
+    monkeypatch.setattr(installations, "is_enabled", unknown)
+    r = run.post(f"{P}/internal/weekly-report/run",
+                 json={"tenant_id": T, "dry_run": False, "only_user_id": "u9"}, headers=SECRET)
+    assert r.status_code == 503
+    assert run.calls["manual"] == []
+
+
+def test_dry_run_still_works_without_the_module(run, monkeypatch):
+    from app.services import installations
+
+    monkeypatch.setattr(installations, "is_enabled", lambda t, **_: False)
+    r = run.post(f"{P}/internal/weekly-report/run", json={"tenant_id": T}, headers=SECRET)
+    assert r.status_code == 200 and r.json()["dry_run"] is True

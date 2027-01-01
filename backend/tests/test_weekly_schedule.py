@@ -171,7 +171,7 @@ class World:
         monkeypatch.setattr(sm.store, "has_sent_delivery", lambda t, w: (t, w) in self.sent)
         monkeypatch.setattr(sm.store, "mark_missed", lambda *a: self.missed.append(a))
         monkeypatch.setattr(sm.deliver, "deliver", self._deliver)
-        monkeypatch.setattr(sm, "active_tenants", lambda: [T, T2])
+        monkeypatch.setattr(sm.installations, "enabled_tenants", lambda: frozenset({T, T2}))
 
     def _tz(self, t):
         self.calls.append(("tz", t))

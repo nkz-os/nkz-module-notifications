@@ -9,11 +9,14 @@ import logging
 
 from app.config import get_settings
 from app.db import get_conn
+from app.services import installations
 
 logger = logging.getLogger(__name__)
 
 _SEV_LABEL = {"critical": "CRÍTICO", "high": "ALTO", "medium": "MEDIO", "low": "BAJO"}
 _SEV_ORDER_KEY = {"critical": 0, "high": 1, "medium": 2, "low": 3}
+# A pass postponed because nobody could say where the module is enabled is retried this soon.
+POSTPONED_RETRY_S = 900
 
 
 def _build_message(items: list[dict]) -> str:
@@ -30,8 +33,27 @@ def _build_message(items: list[dict]) -> str:
     return "\n".join(lines)
 
 
+def _mark_sent(tenant_id: str) -> None:
+    conn = get_conn()
+    try:
+        with conn.cursor() as cur:
+            cur.execute(
+                "UPDATE notifications.digest_queue SET sent_at = now() "
+                "WHERE tenant_id = %s AND sent_at IS NULL",
+                (tenant_id,),
+            )
+        conn.commit()
+    finally:
+        conn.close()
+
+
 def send_digest_once() -> dict:
-    """Una pasada del digest. Nunca lanza. Returns {'tenants': n, 'sent': m}."""
+    """Una pasada del digest. Nunca lanza. Returns {'tenants': n, 'sent': m}.
+
+    Solo envía donde notifications está activado. Lo pendiente de una organización donde no lo
+    está se da por tratado sin enviarlo (así, al reactivar, no salen avisos viejos). Si nadie
+    puede decir dónde está activado, la pasada no envía ni marca nada: {'postponed': ...}.
+    """
     from app.dispatcher import NotificationDispatcher
 
     sent = tenants = 0
@@ -48,9 +70,21 @@ def send_digest_once() -> dict:
     finally:
         conn.close()
 
+    if not tenant_rows:
+        return {"tenants": 0, "sent": 0}
+    try:
+        enabled = installations.enabled_tenants()
+    except installations.InstallationsUnknown:
+        logger.error("digest pass postponed: installations unknown, nothing sent or marked")
+        return {"postponed": "installations_unknown"}
+
     dispatcher = NotificationDispatcher()
     for row in tenant_rows:
         tenant_id = row["tenant_id"]
+        if tenant_id not in enabled:
+            _mark_sent(tenant_id)
+            logger.info("digest discarded for %s: module not enabled", tenant_id)
+            continue
         conn = get_conn()
         try:
             with conn.cursor() as cur:
@@ -77,17 +111,7 @@ def send_digest_once() -> dict:
         tenants += 1
         if ok:
             sent += 1
-            conn = get_conn()
-            try:
-                with conn.cursor() as cur:
-                    cur.execute(
-                        "UPDATE notifications.digest_queue SET sent_at = now() "
-                        "WHERE tenant_id = %s AND sent_at IS NULL",
-                        (tenant_id,),
-                    )
-                conn.commit()
-            finally:
-                conn.close()
+            _mark_sent(tenant_id)
         elif skipped:
             logger.info("digest skipped for %s (no channels configured)", tenant_id)
         else:
@@ -102,10 +126,13 @@ async def run_digest_sender(interval_hours: int | None = None) -> None:
     settings = get_settings()
     interval = (interval_hours or settings.digest_interval_hours) * 3600
     while True:
+        wait = interval
         try:
-            await asyncio.to_thread(send_digest_once)
+            result = await asyncio.to_thread(send_digest_once)
+            if isinstance(result, dict) and "postponed" in result:
+                wait = min(interval, POSTPONED_RETRY_S)
         except asyncio.CancelledError:
             raise
         except Exception as exc:  # noqa: BLE001
             logger.warning("digest pass failed: %s", exc)
-        await asyncio.sleep(interval)
+        await asyncio.sleep(wait)
