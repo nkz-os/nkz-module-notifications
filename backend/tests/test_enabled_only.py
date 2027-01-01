@@ -472,9 +472,38 @@ def _refresher_waits(monkeypatch, ok):
 
 
 def test_the_refresher_asks_every_45_s_and_every_15_s_after_a_failure(monkeypatch):
-    assert _refresher_waits(monkeypatch, True) == [installations.REFRESH_S] == [45.0]
+    assert _refresher_waits(monkeypatch, True) == [installations.REFRESH_S] == [30.0]
     assert _refresher_waits(monkeypatch, False) == [installations.REFRESH_FAILED_S] == [15.0]
-    assert installations.REFRESH_S < installations.FRESH_S
+
+
+def test_the_next_answer_lands_before_the_current_one_stops_being_fresh():
+    # Stamped at ask start; two slowest asks in a row must still fit inside the fresh window.
+    assert installations.REFRESH_S + 2 * installations.ASK_TIMEOUT_S < installations.FRESH_S
+
+
+def test_an_ask_that_outlasts_its_limit_is_a_failure(monkeypatch):
+    async def drip(*_a, **_k):
+        await asyncio.sleep(5)
+
+    monkeypatch.setattr(installations, "installed_tenants", drip)
+    monkeypatch.setattr(installations, "ASK_TIMEOUT_S", 0.05)
+    with pytest.raises(asyncio.TimeoutError):
+        installations._fetch_enabled()
+
+
+def test_the_refresh_runs_outside_the_shared_executor(monkeypatch):
+    import threading
+
+    names = []
+    monkeypatch.setattr(installations, "refresh_now", lambda: names.append(threading.current_thread().name) or True)
+
+    async def stop(_s):
+        raise asyncio.CancelledError
+
+    monkeypatch.setattr(installations.asyncio, "sleep", stop)
+    with pytest.raises(asyncio.CancelledError):
+        asyncio.run(REAL_RUN_REFRESHER())
+    assert names and names[0].startswith("installations-refresher")
 
 
 def test_the_pod_starts_the_refresher(monkeypatch):

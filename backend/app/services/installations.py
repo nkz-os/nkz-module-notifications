@@ -33,6 +33,7 @@ import threading
 import time
 import unicodedata
 from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 
 from nkz_platform_sdk.installations import installed_tenants
@@ -48,8 +49,12 @@ FRESH_S = 60.0
 STALE_OK_S = 900.0
 # After a failed ask, a waiting caller does not ask again for this long (each ask can take 10 s).
 RETRY_AFTER_FAILURE_S = 30.0
-# Background refresh: on success every REFRESH_S (< FRESH_S), after a failure every REFRESH_FAILED_S.
-REFRESH_S = 45.0
+# Whole-ask limit (the SDK's own timeout is per network phase, a slow drip could outlast it).
+ASK_TIMEOUT_S = 10.0
+# Background refresh: on success every REFRESH_S, after a failure every REFRESH_FAILED_S.
+# REFRESH_S + 2 * ASK_TIMEOUT_S < FRESH_S: an answer is stamped when its ask starts, so even with two
+# slowest asks in a row the next answer lands before the current one stops being fresh.
+REFRESH_S = 30.0
 REFRESH_FAILED_S = 15.0
 
 
@@ -88,7 +93,10 @@ def internal_secret() -> str:
 
 
 def _fetch_enabled() -> frozenset[str]:
-    inst = asyncio.run(installed_tenants(MODULE_ID, internal_secret=internal_secret()))
+    inst = asyncio.run(asyncio.wait_for(
+        installed_tenants(MODULE_ID, internal_secret=internal_secret(), timeout=ASK_TIMEOUT_S),
+        timeout=ASK_TIMEOUT_S,
+    ))
     return frozenset(inst.enabled)
 
 
@@ -177,12 +185,17 @@ def refresh_now(*, clock: Callable[[], float] = time.monotonic) -> bool:
         return _last is not None and _last_failure is None
 
 
+# Own thread: a burst of notification work in the shared default executor must not delay the refresh.
+_refresh_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="installations-refresher")
+
+
 async def run_refresher() -> None:
     """Keep the answer fresh: ask at start, then every REFRESH_S (REFRESH_FAILED_S after a failure). Never raises."""
+    loop = asyncio.get_running_loop()
     while True:
         ok = False
         try:
-            ok = await asyncio.to_thread(refresh_now)
+            ok = await loop.run_in_executor(_refresh_executor, refresh_now)
             if not ok:
                 logger.warning("installations: background refresh failed; retrying in %.0f s", REFRESH_FAILED_S)
         except asyncio.CancelledError:

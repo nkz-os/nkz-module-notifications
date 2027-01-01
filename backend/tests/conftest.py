@@ -17,6 +17,9 @@ class _EveryTenant(frozenset):
     def __contains__(self, item) -> bool:  # noqa: D105
         return True
 
+    def __bool__(self) -> bool:  # noqa: D105
+        return True
+
     def __iter__(self):  # noqa: D105
         raise AssertionError("set an explicit enabled-tenant list in this test")
 
